@@ -1,0 +1,952 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Single File Roguelike</title>
+    <style>
+        :root {
+            --bg-color: #111;
+            --text-color: #eee;
+            --panel-bg: #222;
+            --accent-color: #d4af37; /* Gold */
+            --log-font: 'Courier New', Courier, monospace;
+        }
+
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            font-family: sans-serif;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        #game-container {
+            display: flex;
+            width: 960px;
+            height: 600px;
+            background-color: var(--panel-bg);
+            border: 2px solid #444;
+            box-shadow: 0 0 20px rgba(0,0,0,0.8);
+        }
+
+        #canvas-wrapper {
+            position: relative;
+            width: 700px; /* Map Area */
+            height: 600px;
+            background-color: #000;
+        }
+
+        canvas {
+            display: block;
+        }
+
+        #sidebar {
+            width: 260px;
+            padding: 15px;
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            border-left: 2px solid #444;
+        }
+
+        h1 {
+            font-size: 20px;
+            margin: 0 0 15px 0;
+            color: var(--accent-color);
+            text-align: center;
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+
+        #stats {
+            margin-bottom: 20px;
+            font-size: 14px;
+            line-height: 1.6;
+        }
+        .stat-row { display: flex; justify-content: space-between; }
+        .stat-label { color: #aaa; }
+        .stat-val { font-weight: bold; color: #fff; }
+
+        #controls-help {
+            font-size: 11px;
+            color: #888;
+            background: #1a1a1a;
+            padding: 8px;
+            margin-bottom: 15px;
+            border-radius: 4px;
+        }
+
+        #message-log {
+            flex-grow: 1;
+            background-color: #111;
+            border: 1px solid #333;
+            padding: 8px;
+            font-family: var(--log-font);
+            font-size: 12px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column-reverse; /* Newest at bottom visually, but we insert top */
+        }
+
+        .log-entry { margin-bottom: 4px; border-bottom: 1px solid #222; padding-bottom: 2px;}
+        .log-damage-given { color: #ff8888; }
+        .log-damage-taken { color: #ff4444; font-weight: bold; }
+        .log-heal { color: #88ff88; }
+        .log-item { color: #88ffff; }
+        .log-level { color: #ffff88; font-weight: bold; }
+        .log-system { color: #aaa; font-style: italic; }
+
+        /* Overlay for Game Over / Clear */
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.85);
+            display: none; /* Flex when active */
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 10;
+        }
+        #overlay-title { font-size: 48px; color: #fff; margin-bottom: 20px; }
+        #overlay-desc { font-size: 18px; color: #ccc; margin-bottom: 40px; text-align: center; }
+        #restart-msg { font-size: 14px; color: var(--accent-color); animation: blink 1s infinite; }
+
+        @keyframes blink { 50% { opacity: 0.5; } }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <div id="canvas-wrapper">
+        <canvas id="gameCanvas" width="700" height="600"></canvas>
+        <div id="overlay">
+            <div id="overlay-title">GAME OVER</div>
+            <div id="overlay-desc"></div>
+            <div id="restart-msg">Press [R] to Restart</div>
+        </div>
+    </div>
+    <div id="sidebar">
+        <h1>JS Rogue</h1>
+        <div id="stats">
+            <!-- Stats inserted via JS -->
+        </div>
+        <div id="controls-help">
+            <b>操作方法:</b><br>
+            移動/攻撃: 矢印キー or WASD<br>
+            階段を下りる: [Enter]<br>
+            ポーション使用: [H] or [Space]<br>
+            待機: [.] (ピリオド)
+        </div>
+        <div id="message-log">
+            <!-- Logs go here -->
+        </div>
+    </div>
+</div>
+
+<script>
+/**
+ * ==========================================
+ * 定数・設定 (Configuration)
+ * ==========================================
+ */
+const TILE_SIZE = 24;
+const MAP_WIDTH = 60;  // グリッド数
+const MAP_HEIGHT = 40; // グリッド数
+const FOV_RADIUS = 8;  // 視界半径
+const MAX_FLOORS = 5;  // 全階層数
+
+// タイル定義
+const TILE = {
+    WALL: '#',
+    FLOOR: '.',
+    STAIRS: '>'
+};
+
+// 色設定
+const COLORS = {
+    WALL: '#444',
+    WALL_DARK: '#222',
+    FLOOR: '#888',
+    FLOOR_DARK: '#333',
+    PLAYER: '#fff',
+    ENEMY_SLIME: '#8f8',
+    ENEMY_ORC: '#f88',
+    ENEMY_DRAGON: '#f4f',
+    ITEM_POTION: '#8ff',
+    ITEM_SWORD: '#fa0',
+    ITEM_SHIELD: '#aaa',
+    STAIRS: '#d4af37'
+};
+
+/**
+ * ==========================================
+ * ユーティリティ (Utils)
+ * ==========================================
+ */
+const RNG = {
+    // min以上max以下のランダム整数
+    range: (min, max) => Math.floor(Math.random() * (max - min + 1)) + min,
+    // 配列からランダムに1つ取得
+    pick: (arr) => arr[Math.floor(Math.random() * arr.length)],
+    // 確率判定 (percent: 0-100)
+    chance: (percent) => Math.random() * 100 < percent
+};
+
+/**
+ * ==========================================
+ * クラス定義 (Classes)
+ * ==========================================
+ */
+
+// 基本的な存在（座標と描画情報）
+class Entity {
+    constructor(x, y, char, color, name) {
+        this.x = x;
+        this.y = y;
+        this.char = char; // 描画用文字（簡易的）
+        this.color = color;
+        this.name = name;
+    }
+}
+
+// アイテムクラス
+class Item extends Entity {
+    constructor(x, y, type) {
+        super(x, y, '?', '#fff', 'Unknown');
+        this.type = type;
+        this.initType();
+    }
+
+    initType() {
+        switch(this.type) {
+            case 'potion':
+                this.char = '!';
+                this.color = COLORS.ITEM_POTION;
+                this.name = '回復ポーション';
+                break;
+            case 'sword':
+                this.char = '/';
+                this.color = COLORS.ITEM_SWORD;
+                this.name = '魔法の剣(攻+1)';
+                break;
+            case 'shield':
+                this.char = '[';
+                this.color = COLORS.ITEM_SHIELD;
+                this.name = '鉄の盾(防+1)';
+                break;
+        }
+    }
+}
+
+// キャラクター（プレイヤー・敵）の基底クラス
+class Actor extends Entity {
+    constructor(x, y, char, color, name, hp, atk, def, xpValue) {
+        super(x, y, char, color, name);
+        this.maxHp = hp;
+        this.hp = hp;
+        this.atk = atk;
+        this.def = def;
+        this.xpValue = xpValue; // 倒した時の経験値
+        this.isDead = false;
+    }
+
+    takeDamage(amount) {
+        this.hp -= amount;
+        if (this.hp <= 0) {
+            this.hp = 0;
+            this.isDead = true;
+        }
+        return amount;
+    }
+
+    heal(amount) {
+        this.hp = Math.min(this.hp + amount, this.maxHp);
+    }
+
+    // 移動処理（壁判定などはGameクラス側で制御）
+    move(dx, dy) {
+        this.x += dx;
+        this.y += dy;
+    }
+}
+
+// プレイヤー
+class Player extends Actor {
+    constructor(x, y) {
+        super(x, y, '@', COLORS.PLAYER, 'Hero', 30, 4, 1, 0);
+        this.level = 1;
+        this.xp = 0;
+        this.nextLevelXp = 20;
+        this.potions = 1; // 初期所持数
+    }
+
+    gainXp(amount) {
+        this.xp += amount;
+        game.log.add(`経験値を ${amount} 獲得した。`, 'log-system');
+        if (this.xp >= this.nextLevelXp) {
+            this.levelUp();
+        }
+    }
+
+    levelUp() {
+        this.level++;
+        this.xp -= this.nextLevelXp;
+        this.nextLevelXp = Math.floor(this.nextLevelXp * 1.5);
+        
+        // ステータス上昇
+        this.maxHp += 10;
+        this.hp = this.maxHp; // 全回復
+        this.atk += 1;
+        
+        game.log.add(`レベルアップ！ Lv${this.level} になった！(HP/攻 上昇)`, 'log-level');
+    }
+}
+
+// 敵キャラクター
+class Enemy extends Actor {
+    constructor(x, y, difficulty) {
+        // 簡易的な敵生成ロジック
+        let type = 'slime';
+        if (difficulty > 3) type = RNG.chance(50) ? 'orc' : 'slime';
+        if (difficulty > 4) type = RNG.chance(30) ? 'dragon' : (RNG.chance(50) ? 'orc' : 'slime');
+
+        // ボス判定（最終階）
+        if (difficulty === 999) type = 'boss';
+
+        let stats = {};
+        switch(type) {
+            case 'slime':
+                stats = { char: 's', col: COLORS.ENEMY_SLIME, name: 'スライム', hp: 10, atk: 3, def: 0, xp: 5 };
+                break;
+            case 'orc':
+                stats = { char: 'o', col: COLORS.ENEMY_ORC, name: 'オーク', hp: 20, atk: 5, def: 1, xp: 15 };
+                break;
+            case 'dragon':
+                stats = { char: 'D', col: COLORS.ENEMY_DRAGON, name: 'ドラゴン', hp: 40, atk: 8, def: 3, xp: 50 };
+                break;
+            case 'boss':
+                stats = { char: 'B', col: '#f00', name: '魔王', hp: 100, atk: 12, def: 5, xp: 0 };
+                break;
+        }
+        // 階層に応じて少し強くする
+        const scalar = (type === 'boss') ? 0 : Math.floor(difficulty * 0.5);
+        
+        super(x, y, stats.char, stats.col, stats.name, stats.hp + scalar * 2, stats.atk + scalar, stats.def, stats.xp);
+    }
+
+    // AI: プレイヤーが近くにいれば近づく
+    act(map, player, actors) {
+        if (this.isDead) return;
+
+        const dist = Math.abs(this.x - player.x) + Math.abs(this.y - player.y);
+        if (dist > 8) return; // 遠すぎる場合は何もしない
+
+        if (dist === 1) {
+            // 攻撃
+            game.battle(this, player);
+        } else {
+            // 移動 (単純なアプローチ: X優先かY優先をランダムに)
+            let dx = (player.x > this.x) ? 1 : (player.x < this.x) ? -1 : 0;
+            let dy = (player.y > this.y) ? 1 : (player.y < this.y) ? -1 : 0;
+
+            // 他の敵や壁と重ならないか簡易チェック
+            if (dx !== 0 && !map.isBlocked(this.x + dx, this.y, actors)) {
+                this.move(dx, 0);
+            } else if (dy !== 0 && !map.isBlocked(this.x, this.y + dy, actors)) {
+                this.move(0, dy);
+            }
+        }
+    }
+}
+
+// ダンジョンマップ生成・管理
+class DungeonMap {
+    constructor(width, height) {
+        this.width = width;
+        this.height = height;
+        this.tiles = []; // { type, visible, seen }
+        this.rooms = [];
+        this.startPos = { x: 0, y: 0 };
+        this.stairsPos = { x: 0, y: 0 };
+    }
+
+    generate(floor) {
+        // 初期化：すべて壁
+        this.tiles = [];
+        for (let y = 0; y < this.height; y++) {
+            const row = [];
+            for (let x = 0; x < this.width; x++) {
+                row.push({ type: TILE.WALL, visible: false, seen: false });
+            }
+            this.tiles.push(row);
+        }
+
+        // 部屋生成
+        this.rooms = [];
+        const maxRooms = 10 + floor;
+        const minSize = 4;
+        const maxSize = 10;
+
+        for (let i = 0; i < maxRooms; i++) {
+            const w = RNG.range(minSize, maxSize);
+            const h = RNG.range(minSize, maxSize);
+            const x = RNG.range(1, this.width - w - 1);
+            const y = RNG.range(1, this.height - h - 1);
+
+            const newRoom = { x, y, w, h };
+
+            // 重なりチェック
+            let failed = false;
+            for (let other of this.rooms) {
+                if (newRoom.x <= other.x + other.w && newRoom.x + newRoom.w >= other.x &&
+                    newRoom.y <= other.y + other.h && newRoom.y + newRoom.h >= other.y) {
+                    failed = true;
+                    break;
+                }
+            }
+
+            if (!failed) {
+                this.createRoom(newRoom);
+                if (this.rooms.length > 0) {
+                    const prev = this.rooms[this.rooms.length - 1];
+                    this.connectRooms(prev, newRoom);
+                }
+                this.rooms.push(newRoom);
+            }
+        }
+
+        // 開始位置と階段位置
+        const startRoom = this.rooms[0];
+        this.startPos = { 
+            x: Math.floor(startRoom.x + startRoom.w / 2), 
+            y: Math.floor(startRoom.y + startRoom.h / 2) 
+        };
+
+        const endRoom = this.rooms[this.rooms.length - 1];
+        this.stairsPos = { 
+            x: Math.floor(endRoom.x + endRoom.w / 2), 
+            y: Math.floor(endRoom.y + endRoom.h / 2) 
+        };
+        this.tiles[this.stairsPos.y][this.stairsPos.x].type = TILE.STAIRS;
+    }
+
+    createRoom(room) {
+        for (let y = room.y; y < room.y + room.h; y++) {
+            for (let x = room.x; x < room.x + room.w; x++) {
+                this.tiles[y][x].type = TILE.FLOOR;
+            }
+        }
+    }
+
+    connectRooms(roomA, roomB) {
+        // 中心点
+        const cAx = Math.floor(roomA.x + roomA.w / 2);
+        const cAy = Math.floor(roomA.y + roomA.h / 2);
+        const cBx = Math.floor(roomB.x + roomB.w / 2);
+        const cBy = Math.floor(roomB.y + roomB.h / 2);
+
+        // 水平→垂直 または 垂直→水平 でつなぐ
+        if (Math.random() < 0.5) {
+            this.createHTunnel(cAx, cBx, cAy);
+            this.createVTunnel(cAy, cBy, cBx);
+        } else {
+            this.createVTunnel(cAy, cBy, cAx);
+            this.createHTunnel(cAx, cBx, cBy);
+        }
+    }
+
+    createHTunnel(x1, x2, y) {
+        for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++) {
+            this.tiles[y][x].type = TILE.FLOOR;
+        }
+    }
+    createVTunnel(y1, y2, x) {
+        for (let y = Math.min(y1, y2); y <= Math.max(y1, y2); y++) {
+            this.tiles[y][x].type = TILE.FLOOR;
+        }
+    }
+
+    // 指定座標が通行可能か（actors配列を渡せば敵との衝突も判定）
+    isBlocked(x, y, actors = []) {
+        if (x < 0 || x >= this.width || y < 0 || y >= this.height) return true;
+        if (this.tiles[y][x].type === TILE.WALL) return true;
+        
+        // キャラクターがいるか
+        for (let actor of actors) {
+            if (actor.x === x && actor.y === y && !actor.isDead) return true;
+        }
+        return false;
+    }
+
+    // 視界計算 (FOV) - 単純なRaycasting
+    updateFov(px, py, radius) {
+        // 全タイルを非表示に
+        for (let y = 0; y < this.height; y++) {
+            for (let x = 0; x < this.width; x++) {
+                this.tiles[y][x].visible = false;
+            }
+        }
+
+        // 360度レイを飛ばす
+        for (let i = 0; i < 360; i += 2) { // 少し間引いて軽量化
+            const rad = i * (Math.PI / 180);
+            const dx = Math.cos(rad);
+            const dy = Math.sin(rad);
+            
+            let ox = px + 0.5;
+            let oy = py + 0.5;
+
+            for (let dist = 0; dist < radius; dist++) {
+                ox += dx;
+                oy += dy;
+                const tx = Math.floor(ox);
+                const ty = Math.floor(oy);
+
+                if (tx < 0 || tx >= this.width || ty < 0 || ty >= this.height) break;
+
+                this.tiles[ty][tx].visible = true;
+                this.tiles[ty][tx].seen = true;
+
+                if (this.tiles[ty][tx].type === TILE.WALL) break; // 壁で視界遮断
+            }
+        }
+    }
+}
+
+// メッセージログUI
+class MessageLog {
+    constructor() {
+        this.el = document.getElementById('message-log');
+        this.maxLines = 50;
+    }
+
+    add(text, className = '') {
+        const div = document.createElement('div');
+        div.textContent = `> ${text}`;
+        div.className = 'log-entry ' + className;
+        
+        // 最新を一番上に表示したいが、flex-direction: column-reverse なので
+        // DOM上では append すれば下に（視覚的には上に）追加される
+        // しかしスクロール動作を考えると、prepend して素直に表示するのが無難
+        // ここではHTML構造側で工夫せず、prependで上に追加する方式をとる
+        // *CSSのflex-direction: column-reverseを使っているので、DOMに追加(append)すると視覚的に「上」に来る
+        
+        this.el.insertBefore(div, this.el.firstChild);
+        
+        // 古いログ削除
+        if (this.el.children.length > this.maxLines) {
+            this.el.removeChild(this.el.lastChild);
+        }
+    }
+
+    clear() {
+        this.el.innerHTML = '';
+    }
+}
+
+/**
+ * ==========================================
+ * ゲーム本体 (Game Core)
+ * ==========================================
+ */
+class Game {
+    constructor() {
+        this.canvas = document.getElementById('gameCanvas');
+        this.ctx = this.canvas.getContext('2d');
+        
+        this.map = new DungeonMap(MAP_WIDTH, MAP_HEIGHT);
+        this.log = new MessageLog();
+        
+        this.floor = 1;
+        this.player = null;
+        this.enemies = [];
+        this.items = [];
+        
+        this.gameState = 'START'; // START, PLAY, WIN, LOSE
+
+        // キー入力バインド
+        window.addEventListener('keydown', (e) => this.handleInput(e));
+        
+        this.initGame();
+    }
+
+    initGame() {
+        this.floor = 1;
+        this.log.clear();
+        this.log.add('ようこそ、深淵のダンジョンへ。', 'log-system');
+        this.gameState = 'PLAY';
+        
+        this.player = new Player(0, 0);
+        this.setupFloor();
+        this.updateStats();
+        this.render();
+        
+        this.toggleOverlay(false);
+    }
+
+    setupFloor() {
+        // マップ生成
+        this.map.generate(this.floor);
+        
+        // プレイヤー配置
+        this.player.x = this.map.startPos.x;
+        this.player.y = this.map.startPos.y;
+
+        // 敵・アイテム生成
+        this.enemies = [];
+        this.items = [];
+        
+        // 部屋ごとに敵やアイテムを確率配置（スタート部屋除く）
+        this.map.rooms.forEach((room, index) => {
+            if (index === 0) return; // スタート部屋は安全
+
+            const cx = Math.floor(room.x + room.w / 2);
+            const cy = Math.floor(room.y + room.h / 2);
+
+            // ボス戦（最終階、最後の部屋）
+            if (this.floor === MAX_FLOORS && index === this.map.rooms.length - 1) {
+                this.enemies.push(new Enemy(cx, cy, 999));
+                return;
+            }
+
+            // 通常敵
+            if (RNG.chance(60)) {
+                this.enemies.push(new Enemy(cx, cy, this.floor));
+            }
+
+            // アイテム
+            if (RNG.chance(30)) {
+                const types = ['potion', 'potion', 'sword', 'shield']; // Potionが出やすい
+                this.items.push(new Item(cx + (RNG.chance(50)?1:-1), cy, RNG.pick(types)));
+            }
+        });
+
+        this.log.add(`地下 ${this.floor} 階に到達した。`);
+        
+        // 視界更新
+        this.map.updateFov(this.player.x, this.player.y, FOV_RADIUS);
+    }
+
+    handleInput(e) {
+        if (this.gameState === 'WIN' || this.gameState === 'LOSE') {
+            if (e.key.toLowerCase() === 'r') {
+                this.initGame();
+            }
+            return;
+        }
+
+        let tookTurn = false;
+        let dx = 0; 
+        let dy = 0;
+
+        switch(e.key) {
+            case 'ArrowUp': case 'w': dy = -1; break;
+            case 'ArrowDown': case 's': dy = 1; break;
+            case 'ArrowLeft': case 'a': dx = -1; break;
+            case 'ArrowRight': case 'd': dx = 1; break;
+            case '.': tookTurn = true; break; // 待機
+            case 'Enter': 
+                this.tryDescend(); 
+                return; // ターン消費なし、または階層移動でリセット
+            case 'h': case 'H': case ' ':
+                this.usePotion();
+                tookTurn = true; 
+                break;
+        }
+
+        if (dx !== 0 || dy !== 0) {
+            tookTurn = this.tryMovePlayer(dx, dy);
+        }
+
+        if (tookTurn) {
+            this.processTurn();
+        }
+    }
+
+    tryMovePlayer(dx, dy) {
+        const destX = this.player.x + dx;
+        const destY = this.player.y + dy;
+
+        // 壁判定
+        if (this.map.tiles[destY][destX].type === TILE.WALL) {
+            return false;
+        }
+
+        // 敵判定
+        const target = this.enemies.find(e => e.x === destX && e.y === destY && !e.isDead);
+        if (target) {
+            this.battle(this.player, target);
+            return true;
+        }
+
+        // 移動
+        this.player.move(dx, dy);
+        
+        // アイテム取得チェック
+        this.checkItemPickup();
+
+        return true;
+    }
+
+    checkItemPickup() {
+        const idx = this.items.findIndex(i => i.x === this.player.x && i.y === this.player.y);
+        if (idx !== -1) {
+            const item = this.items[idx];
+            this.items.splice(idx, 1);
+            
+            if (item.type === 'potion') {
+                this.player.potions++;
+                this.log.add(`${item.name} を拾った。(所持数: ${this.player.potions})`, 'log-item');
+            } else if (item.type === 'sword') {
+                this.player.atk++;
+                this.log.add(`${item.name} を装備！攻撃力が上がった。`, 'log-item');
+            } else if (item.type === 'shield') {
+                this.player.def++;
+                this.log.add(`${item.name} を装備！防御力が上がった。`, 'log-item');
+            }
+        }
+    }
+
+    usePotion() {
+        if (this.player.potions > 0) {
+            if (this.player.hp >= this.player.maxHp) {
+                this.log.add('HPは満タンだ。');
+                return;
+            }
+            this.player.potions--;
+            const healAmt = 15;
+            this.player.heal(healAmt);
+            this.log.add(`ポーションを使った。HPが回復した！(${this.player.hp}/${this.player.maxHp})`, 'log-heal');
+        } else {
+            this.log.add('ポーションを持っていない！');
+        }
+    }
+
+    battle(attacker, defender) {
+        const damage = Math.max(1, attacker.atk - defender.def);
+        defender.takeDamage(damage);
+
+        if (attacker === this.player) {
+            this.log.add(`${defender.name} に ${damage} のダメージを与えた！`, 'log-damage-given');
+            if (defender.isDead) {
+                this.log.add(`${defender.name} を倒した！`, 'log-item');
+                this.player.gainXp(defender.xpValue);
+                
+                // ボス撃破判定
+                if (defender.xpValue === 0 && defender.name === '魔王') {
+                    this.gameWin();
+                }
+            }
+        } else {
+            this.log.add(`${attacker.name} から ${damage} のダメージを受けた！`, 'log-damage-taken');
+            if (defender.isDead) {
+                this.gameOver();
+            }
+        }
+    }
+
+    processTurn() {
+        if (this.gameState !== 'PLAY') return;
+
+        // 敵の行動
+        this.enemies.forEach(e => {
+            if (!e.isDead) {
+                // プレイヤーも敵もお互いを障害物とする
+                const allActors = [this.player, ...this.enemies];
+                e.act(this.map, this.player, allActors);
+            }
+        });
+
+        if (this.player.isDead) return;
+
+        // 視界更新
+        this.map.updateFov(this.player.x, this.player.y, FOV_RADIUS);
+        
+        // UI更新
+        this.updateStats();
+        this.render();
+    }
+
+    tryDescend() {
+        if (this.map.tiles[this.player.y][this.player.x].type === TILE.STAIRS) {
+            if (this.floor >= MAX_FLOORS) {
+                // 念のため
+                this.gameWin();
+            } else {
+                this.floor++;
+                this.log.add(`階段を下りた...`, 'log-system');
+                this.setupFloor();
+                this.render();
+                this.updateStats();
+            }
+        } else {
+            this.log.add('ここには階段はない。');
+        }
+    }
+
+    gameOver() {
+        this.gameState = 'LOSE';
+        this.render(); // 最後の状態を描画
+        this.toggleOverlay(true, 'GAME OVER', `地下${this.floor}階で力尽きた...`);
+    }
+
+    gameWin() {
+        this.gameState = 'WIN';
+        this.toggleOverlay(true, 'CONGRATULATIONS!', `ダンジョンを踏破し、魔王を倒した！`);
+    }
+
+    updateStats() {
+        const s = document.getElementById('stats');
+        s.innerHTML = `
+            <div class="stat-row"><span class="stat-label">Floor:</span> <span class="stat-val">${this.floor}/${MAX_FLOORS}</span></div>
+            <div class="stat-row"><span class="stat-label">Level:</span> <span class="stat-val">${this.player.level}</span></div>
+            <div class="stat-row"><span class="stat-label">HP:</span> <span class="stat-val" style="color:${this.player.hp < this.player.maxHp*0.3 ? '#f44' : '#fff'}">${this.player.hp} / ${this.player.maxHp}</span></div>
+            <div class="stat-row"><span class="stat-label">ATK:</span> <span class="stat-val">${this.player.atk}</span></div>
+            <div class="stat-row"><span class="stat-label">DEF:</span> <span class="stat-val">${this.player.def}</span></div>
+            <div class="stat-row"><span class="stat-label">EXP:</span> <span class="stat-val">${this.player.xp} / ${this.player.nextLevelXp}</span></div>
+            <div class="stat-row"><span class="stat-label">Potion:</span> <span class="stat-val">${this.player.potions}</span></div>
+        `;
+    }
+
+    toggleOverlay(show, title = '', desc = '') {
+        const el = document.getElementById('overlay');
+        if (show) {
+            el.style.display = 'flex';
+            document.getElementById('overlay-title').textContent = title;
+            document.getElementById('overlay-desc').textContent = desc;
+            document.getElementById('overlay-title').style.color = (title === 'GAME OVER') ? '#f44' : '#fd4';
+        } else {
+            el.style.display = 'none';
+        }
+    }
+
+    /**
+     * ==========================================
+     * 描画 (Rendering)
+     * ==========================================
+     */
+    render() {
+        // 画面クリア
+        this.ctx.fillStyle = '#000';
+        this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+
+        // カメラ位置（プレイヤー中心）
+        const viewW = Math.floor(this.canvas.width / TILE_SIZE);
+        const viewH = Math.floor(this.canvas.height / TILE_SIZE);
+        
+        // プレイヤーが画面中央に来るようなオフセット
+        let offsetX = this.player.x - Math.floor(viewW / 2);
+        let offsetY = this.player.y - Math.floor(viewH / 2);
+
+        // マップ描画
+        for (let y = 0; y < viewH; y++) {
+            for (let x = 0; x < viewW; x++) {
+                const mapX = x + offsetX;
+                const mapY = y + offsetY;
+
+                // 画面上の描画座標
+                const screenX = x * TILE_SIZE;
+                const screenY = y * TILE_SIZE;
+
+                // マップ範囲外は黒
+                if (mapX < 0 || mapX >= MAP_WIDTH || mapY < 0 || mapY >= MAP_HEIGHT) {
+                    continue;
+                }
+
+                const tile = this.map.tiles[mapY][mapX];
+
+                if (tile.visible) {
+                    // 可視エリア
+                    if (tile.type === TILE.WALL) {
+                        this.drawRect(screenX, screenY, COLORS.WALL);
+                    } else if (tile.type === TILE.FLOOR) {
+                        this.drawRect(screenX, screenY, COLORS.FLOOR);
+                        this.ctx.fillStyle = '#222'; // 床の模様っぽく点を打つ
+                        this.ctx.fillRect(screenX + 10, screenY + 10, 2, 2);
+                    } else if (tile.type === TILE.STAIRS) {
+                        this.drawRect(screenX, screenY, COLORS.FLOOR);
+                        this.drawChar(screenX, screenY, '>', COLORS.STAIRS);
+                    }
+                } else if (tile.seen) {
+                    // 一度見たエリア（暗く表示）
+                    if (tile.type === TILE.WALL) {
+                        this.drawRect(screenX, screenY, COLORS.WALL_DARK);
+                    } else {
+                        this.drawRect(screenX, screenY, COLORS.FLOOR_DARK);
+                    }
+                }
+                // 未探索は黒のまま
+            }
+        }
+
+        // アイテム描画 (可視エリアのみ)
+        this.items.forEach(item => {
+            if (this.isInView(item, offsetX, offsetY, viewW, viewH) && this.map.tiles[item.y][item.x].visible) {
+                const sx = (item.x - offsetX) * TILE_SIZE;
+                const sy = (item.y - offsetY) * TILE_SIZE;
+                this.drawChar(sx, sy, item.char, item.color);
+            }
+        });
+
+        // 敵描画 (可視エリアのみ)
+        this.enemies.forEach(enemy => {
+            if (!enemy.isDead && 
+                this.isInView(enemy, offsetX, offsetY, viewW, viewH) && 
+                this.map.tiles[enemy.y][enemy.x].visible) {
+                
+                const sx = (enemy.x - offsetX) * TILE_SIZE;
+                const sy = (enemy.y - offsetY) * TILE_SIZE;
+                this.drawChar(sx, sy, enemy.char, enemy.color);
+
+                // HPバー簡易表示
+                const hpPct = enemy.hp / enemy.maxHp;
+                this.ctx.fillStyle = 'red';
+                this.ctx.fillRect(sx + 2, sy + TILE_SIZE - 4, TILE_SIZE - 4, 3);
+                this.ctx.fillStyle = '#0f0';
+                this.ctx.fillRect(sx + 2, sy + TILE_SIZE - 4, (TILE_SIZE - 4) * hpPct, 3);
+            }
+        });
+
+        // プレイヤー描画
+        const pSx = (this.player.x - offsetX) * TILE_SIZE;
+        const pSy = (this.player.y - offsetY) * TILE_SIZE;
+        this.drawChar(pSx, pSy, this.player.char, this.player.color);
+    }
+
+    isInView(obj, ox, oy, w, h) {
+        return obj.x >= ox && obj.x < ox + w && obj.y >= oy && obj.y < oy + h;
+    }
+
+    drawRect(x, y, color) {
+        this.ctx.fillStyle = color;
+        this.ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+        // 枠線
+        this.ctx.strokeStyle = '#111';
+        this.ctx.lineWidth = 1;
+        this.ctx.strokeRect(x, y, TILE_SIZE, TILE_SIZE);
+    }
+
+    drawChar(x, y, char, color) {
+        this.ctx.fillStyle = color;
+        this.ctx.font = 'bold 20px monospace';
+        this.ctx.textAlign = 'center';
+        this.ctx.textBaseline = 'middle';
+        this.ctx.fillText(char, x + TILE_SIZE / 2, y + TILE_SIZE / 2);
+    }
+}
+
+// ゲーム開始
+let game;
+window.onload = () => {
+    game = new Game();
+};
+
+</script>
+</body>
+</html>
